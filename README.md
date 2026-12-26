@@ -33,7 +33,7 @@ The final design has nine tables:
 ## Running it
 
 1. Create a PostgreSQL database and run `create_tables_final.sql`.
-2. Point the app at your own database and set your working directory.
+2. Point the app at your own database, set the `SHELTER_DB_PASSWORD` environment variable, and set your working directory.
 3. Put the report queries in a folder named `SQL`, using the file names the app expects.
 4. Run `shiny_r.r` in R. It installs any missing packages.
 
