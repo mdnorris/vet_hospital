@@ -1,812 +1,527 @@
-# PP3 - Team024 - application Rscript final
+# Animal shelter application
+# Originally PP3, Team024 (CS 6400, Spring 2020)
 
-# automated load/install packages: 
-packageList = c("DBI","DT","dplyr","devtools","plyr","Rcpp","RPostgres","shiny","shinyjs","shinydashboard","shinyWidgets","stringr")
-newPackages = packageList[!(packageList %in% installed.packages()[,"Package"])]
-if(length(newPackages)) install.packages(newPackages)
-lapply(packageList, require, character.only = TRUE, quietly = TRUE)
+# Install any missing packages, then load them
+packageList <- c("DBI", "RPostgres", "shiny", "shinydashboard", "DT")
+newPackages <- packageList[!(packageList %in% installed.packages()[, "Package"])]
+if (length(newPackages)) install.packages(newPackages)
+invisible(lapply(packageList, library, character.only = TRUE, warn.conflicts = FALSE))
 
-options(stringsAsFactors = FALSE) #other settings
+options(stringsAsFactors = FALSE)
 
-# github sourced packages (installed from CRAN instead) 
-# devtools::install_github("RcppCore/Rcpp")
-# devtools::install_github("rstats-db/DBI")
-# devtools::install_github("rstats-db/RPostgres")
+# ------------------------------------------------------------------------------
+# DATABASE
+# ------------------------------------------------------------------------------
+# Connection settings come from environment variables. See README.md.
+cn <- dbConnect(RPostgres::Postgres(),
+                host = Sys.getenv("SHELTER_DB_HOST", "localhost"),
+                port = as.integer(Sys.getenv("SHELTER_DB_PORT", "5432")),
+                user = Sys.getenv("SHELTER_DB_USER", "postgres"),
+                password = Sys.getenv("SHELTER_DB_PASSWORD"),
+                dbname = Sys.getenv("SHELTER_DB_NAME", "ingeshelter"))
 
-
-# --------------------------------------------------------------------------------------- 
-getwd()
-setwd('C:/Users/norri/Desktop')
-
-# I. connect to the db
-dr <<- RPostgres::Postgres()
-cn <<- dbConnect(dr,
-                 host = "ingeshelter.cqnrn3vp9iji.us-east-1.rds.amazonaws.com",
-                 port = "5432",
-                 user = "postgres",
-                 password = Sys.getenv("SHELTER_DB_PASSWORD"),
-                 dbname = "ingeshelter")
-# test <- dbGetQuery(cn, paste0("SELECT * FROM breeds"))
-# test2 = dbListTables(cn)
-
-
-# II. load any intial data
-## species options
-speciesOptions = function(){
-  colList = as.data.frame(colnames(dbGetQuery(cn, paste0("SELECT * FROM breeds"))))
-  breedlist = str_replace(colList[,1], "_breeds","")
-  return(breedlist)
+# User input is always passed through params, never pasted into the SQL text
+runQuery <- function(sql, ...) {
+  params <- unname(list(...))
+  if (length(params)) dbGetQuery(cn, sql, params = params) else dbGetQuery(cn, sql)
 }
-so <<- speciesOptions()
 
-## species limit 
-speciesLimit = function(){
-  # speciesLimit = data.frame(species=c("cat","dog"), capacity=c(30,15))
-  speciesLimit = data.frame(species=c("Cat","Dog"), capacity=c(50,50))
-  return(speciesLimit)
+runFile <- function(file, ...) {
+  runQuery(paste(readLines(file.path("SQL", file)), collapse = "\n"), ...)
 }
-sl <<- speciesLimit()
 
-## breed options
-breedOptions = function(){
-  breeds = dbGetQuery(cn, paste0("SELECT * FROM breeds"))
-  return(dbGetQuery(cn, "SELECT * FROM breeds"))
-  c("unknown", "mixed")
+# Returns the number of rows changed
+runChange <- function(sql, ...) dbExecute(cn, sql, params = unname(list(...)))
+
+# Trims text and turns blanks into NA, which the database stores as NULL
+clean <- function(x) {
+  x <- trimws(as.character(x))
+  if (length(x) == 0 || is.na(x[1]) || x[1] == "") NA_character_ else x[1]
 }
-bo <<- breedOptions() # species, breed # for add animal 
-bo2 <<- breedOptions() # for edit animal
 
-## vaccine options
-vaccineOptions = function(){
-  vaccs = dbGetQuery(cn, "SELECT * FROM vaccine_types")
-  vaccsList = vaccs[,1:2]
-  vaccOpt = apply(vaccsList[,1:2], 1, paste, collapse = '-')
-  return(list("vaccOptions" = vaccOpt, "fullVacc" = vaccs))
-}
-vo <<- vaccineOptions() # get a setDiff of this and an animal's list of vaccines given the same species col val & required_adopt col
-# vo$fullVacc
+# Species limits
+speciesLimit <- data.frame(species = c("Cat", "Dog"), capacity = c(50L, 50L))
 
-# Note: global variables = empUn; empStatCode; petIdNum; appNum
+# Choices for the forms
+breeds <- runQuery("SELECT * FROM breeds")
+breedChoices <- list(
+  Cat = c("Unknown", "Mixed", sort(setdiff(unique(breeds$cat_breeds), ""))),
+  Dog = c("Unknown", "Mixed", sort(setdiff(unique(breeds$dog_breeds), "")))
+)
+vaccineTypes <- runQuery("SELECT species, vaccine FROM vaccine_types ORDER BY species, vaccine")
 
-# --------------------------------------------------------------------------------------------------------------------------------------------
+# Reports open on the latest month that has data
+lastMonth <- runQuery("SELECT DATE_TRUNC('month', GREATEST(
+                         (SELECT MAX(surrender_date) FROM animals),
+                         (SELECT MAX(adoption_date) FROM adoption)))::DATE AS m")$m
+if (is.na(lastMonth)) lastMonth <- Sys.Date()
+
+# ------------------------------------------------------------------------------
 # UI
-# --------------------------------------------------------------------------------------------------------------------------------------------
+# ------------------------------------------------------------------------------
+backButton <- function(id) actionButton(id, "Back To Dashboard")
+
 ui <- dashboardPage(
   dashboardHeader(title = "Inge's Animal Haven"),
-  
-  # sidebar menu
-  # dashboardSidebar(collapsed = TRUE, disable = TRUE, sidebarMenu(id = "tabs", 
-  dashboardSidebar(collapsed = TRUE, disable = TRUE, sidebarMenu(id = "tabs",                                                                
-                                                                 h4("Welcome!"),
-                                                                 menuItem("Go To Login", tabName = "loginTab", icon = icon("dashboard")),
-                                                                 menuItem("Settings", tabName = "settings",
-                                                                          menuSubItem("Animal Dashboard", tabName = "dashTab"), 
-                                                                          menuSubItem("Add Animal", tabName = "addAnimal"), 
-                                                                          menuSubItem("Animal Detail", tabName = "displayUpdateAnimal"), 
-                                                                          menuSubItem("Add Adopt App", tabName = "addAdoptApp"), 
-                                                                          menuSubItem("Review Adopt App", tabName = "reviewAdoptApp"), 
-                                                                          menuSubItem("Add Adoption", tabName = "addAdoption"),
-                                                                          menuSubItem("Reports", tabName = "runReports"))
+
+  # The sidebar is hidden. It exists so the server can switch tabs.
+  dashboardSidebar(collapsed = TRUE, disable = TRUE, sidebarMenu(
+    id = "tabs",
+    menuItem("Login", tabName = "loginTab"),
+    menuItem("Animal Dashboard", tabName = "dashTab"),
+    menuItem("Add Animal", tabName = "addAnimal"),
+    menuItem("Animal Detail", tabName = "displayUpdateAnimal"),
+    menuItem("Add Adopt App", tabName = "addAdoptApp"),
+    menuItem("Review Adopt App", tabName = "reviewAdoptApp"),
+    menuItem("Add Adoption", tabName = "addAdoption"),
+    menuItem("Reports", tabName = "runReports")
   )),
-  
-  # dashboard body for collecting input and of output 
+
   dashboardBody(tabItems(
-    
-    # 1. tab to login (all)
+
+    # 1. Login (all)
     tabItem(tabName = "loginTab",
             h2("Please Enter Login Details:"),
-            textInput("username", "Enter Username: ", value = ""),
-            textInput("password", "Enter Password: ", value = ""),
-            actionButton('enterLogin', "Enter"), actionButton('cancelLogin', "Cancel")
-    ),
-    
-    
-    # 2. tab to show the animal dashboard (all)
+            textInput("username", "Enter Username: "),
+            passwordInput("password", "Enter Password: "),
+            actionButton("enterLogin", "Enter"), actionButton("cancelLogin", "Cancel")),
+
+    # 2. Animal dashboard (all)
     tabItem(tabName = "dashTab",
-            h2("Welcome: Animal Dashboard"),
-            tags$hr(style="border-color: black;"),
-            DT::DTOutput('currentDashView'),    # , width = "80%"),  #render table output
-            tags$hr(style="border-color: black;"),
-            numericInput("animalIdNo", "Pet ID: ", ""),
-            actionButton('animalIdChosen', "View Animal"), 
-            tags$hr(style="border-color: black;"),
-            h4("Employee Options: "), 
-            actionButton('jumpToAddAnimal', "Add Animal"), 
-            actionButton('jumpToAddApp', "Add Adoption Application"), # jump to add animal or adoption app
-            h4("Owner Options: "), 
-            actionButton('jumpToReviewApps', "Review Adoption Applications"), 
-            actionButton('jumpToReports', "Run Reports"), # jump to review apps or reports
-            tags$br(),
-            
+            h2("Welcome: Animal Dashboard"), actionButton("logout", "Log Out"), tags$hr(),
+            DTOutput("currentDashView"), tags$hr(),
+            numericInput("animalIdNo", "Pet ID: ", NA, min = 1),
+            actionButton("animalIdChosen", "View Animal"), tags$hr(),
+            h4("Employee Options: "),
+            actionButton("jumpToAddAnimal", "Add Animal"),
+            actionButton("jumpToAddApp", "Add Adoption Application"),
+            h4("Owner Options: "),
+            actionButton("jumpToReviewApps", "Review Adoption Applications"),
+            actionButton("jumpToReports", "Run Reports"),
             h4("Current Capacity:"),
-            DT::DTOutput('animalCap', width = "70%")  #render table output
-    ),
-    
-    
-    # 3. tab for adding a new animal (employee only)
+            tableOutput("animalCap")),
+
+    # 3. Add a new animal (employees)
     tabItem(tabName = "addAnimal",
-            h2("Add Animal"),
-            tags$hr(style="border-color: black;"),
-            textInput("animalName", "Animal Name: ", ""), 
-            numericInput("animalAge", "Animal Age: ", "Enter approx. months old"),
-            radioButtons("sex", "Sex: ", choices = c("male","female","unknown")), 
-            radioButtons("altStatus", "Alteration Status: ", choices = c("neutered","spayed","unknown")),
-            selectizeInput("breed", "Breed: ", choices=bo, multiple=TRUE, options=list('plugins' = list('remove_button'),'create' = TRUE,'persist' = FALSE)),
-            selectizeInput("species", "Species: ", choices=so, multiple=TRUE, options=list('plugins' = list('remove_button'),'create' = TRUE,'persist' = FALSE)),
-            textInput("description", "Animal Description: ", "Enter short description..."), 
-            dateInput("dateOfSurrender", "Date of Surrender: "), 
-            radioButtons("surrControl", "Animal Control Surrender?: ", choices = c("Yes","No")),
-            textInput("surrReason", "Surrender Reason: ", "Enter short description..."),
-            textInput("microchipId", "Microchip ID: ", "Optional"),
-            actionButton("submitAddAnimal", "Submit"), actionButton("cancelAddAnimal", "Delete"), #submit button
-            actionButton("dashFromAddAnimal", "Back To Dashboard") # jump to animal dash
-    ),
-    
-    # 4. tab for viewing an animal, changing details, adding vaccines, adding a new adoption; (all)
+            h2("Add Animal"), tags$hr(),
+            textInput("animalName", "Animal Name: "),
+            numericInput("animalAge", "Age in Months: ", NA, min = 0),
+            radioButtons("sex", "Sex: ", choices = c("Male", "Female", "Unknown"), selected = "Unknown"),
+            radioButtons("altStatus", "Neutered or Spayed: ", choices = c("Yes", "No"), selected = "No"),
+            selectInput("species", "Species: ", choices = speciesLimit$species),
+            selectizeInput("breed", "Breed: ", choices = breedChoices$Cat, multiple = TRUE),
+            textInput("description", "Animal Description: "),
+            dateInput("dateOfSurrender", "Date of Surrender: "),
+            radioButtons("surrControl", "Animal Control Surrender?: ", choices = c("Yes", "No"), selected = "No"),
+            textInput("surrReason", "Surrender Reason: "),
+            textInput("microchipId", "Microchip ID (optional): "),
+            actionButton("submitAddAnimal", "Submit"), backButton("dashFromAddAnimal")),
+
+    # 4. View and edit an animal, and add vaccines (all)
     tabItem(tabName = "displayUpdateAnimal",
-            ## a: display animal details:
             h2("Animal Details"),
-            actionButton('jumpToAddAdopt', "Add Adoption"),
-            actionButton('dashFromAddAdopt', "Back To Dashboard"), 
-            tags$br(),
-            DT::DTOutput('currentAnimalDetail', width = "80%"), #show current animal detail screen
-            tags$hr(style="border-color: black;"),
-            
-            ## b: edit animal details:
-            h2("Edit Animal Details:"), # edit all attr ?
-            radioButtons("sex1", "Sex: ", choices = c("male","female")),  # sex: only if unknown
-            actionButton('addSex1', "Enter"), 
-            radioButtons("altStatus1", "Alteration Status: ", choices = c("neutered","spayed")),    # alt status: if unaltered; 0 vs 1 data entry in sql insert
-            actionButton('addAltStatus1', "Enter"),
-            selectizeInput("breed1", "Breed: ", choices=bo2, multiple=TRUE, options=list('plugins' = list('remove_button'),'create' = TRUE,'persist' = FALSE)), # breed: if unknown/mixed
-            actionButton('addBreed1', "Enter"),
-            textInput("microchipId1", "Microchip ID: ", "Optional"), # microchip
-            actionButton('addMicrochipId1', "Enter"),
-            actionButton("cancelDetail", "Cancel"), #submit button
-            tags$hr(style="border-color: black;"),
-            tags$br(),
+            actionButton("jumpToAddAdopt", "Add Adoption"), backButton("dashFromDetail"),
+            DTOutput("currentAnimalDetail"), tags$hr(),
+            h2("Edit Animal Details:"),
+            helpText("Each detail can be filled in only while it is unknown or empty."),
+            radioButtons("sex1", "Sex: ", choices = c("Male", "Female")),
+            actionButton("addSex1", "Enter"), tags$br(), tags$br(),
+            actionButton("addAltStatus1", "Mark as Neutered or Spayed"), tags$br(), tags$br(),
+            selectizeInput("breed1", "Breed: ", choices = NULL, multiple = TRUE),
+            actionButton("addBreed1", "Enter"),
+            textInput("microchipId1", "Microchip ID: "),
+            actionButton("addMicrochipId1", "Enter"), tags$hr(),
             h2("Animal's Vaccines:"),
-            DT::DTOutput('currentAnimalVacc', width = "85%"),  #show current animal vaccines
-            tags$hr(style="border-color: black;"),
-            
-            ## c: add vaccine:
+            DTOutput("currentAnimalVacc"), tags$hr(),
             h2("Add Vaccine:"),
             dateInput("dateAdmin", "Date Administered: "),
-            dateInput("dateExp", "Date of Expiration: "),
-            selectInput("vaccineType", "Vaccine Name: ", choices=vo$vaccOptions, multiple=FALSE), # split value selected by '-' to do query 
-            numericInput("vaccineNum", "Vaccine #: ", "Optional: vacc/tag #"),
-            actionButton("addVacc", "Add"), actionButton("cancelVacc", "Cancel") #submit button
-    ),
-    
-    # 5. tab to add a new adoption application (all)
+            dateInput("dateExp", "Date of Expiration: ", value = Sys.Date() + 365),
+            selectInput("vaccineType", "Vaccine Name: ", choices = NULL),
+            textInput("vaccineNum", "Vaccine or Tag Number (optional): "),
+            actionButton("addVacc", "Add")),
+
+    # 5. Add an adoption application (employees)
     tabItem(tabName = "addAdoptApp",
             h2("Add New Adoption Application"),
-            textInput("fName", "Applicant First Name: ", ""), textInput("lName", "Applicant Last Name: ", ""),
-            textInput("cfName", "CoApp. First Name: ", "Optional"), textInput("clName", "CoApp. Last Name: ", "Optional"),
-            textInput("add1", "Address - Street: ", ""), textInput("add2", "City: ", ""), textInput("add3", "State: ", ""),  numericInput("add4", "Zip: ", "00000"),
-            numericInput("phone", "Phone Number: ", "##########"),
-            textInput("email", "Email Address: ", ""),
+            textInput("fName", "Applicant First Name: "), textInput("lName", "Applicant Last Name: "),
+            textInput("cfName", "Co-Applicant First Name (optional): "),
+            textInput("clName", "Co-Applicant Last Name (optional): "),
+            textInput("add1", "Street: "), textInput("add2", "City: "), textInput("add3", "State: "),
+            textInput("add4", "Zip: "), textInput("phone", "Phone Number: "),
+            textInput("email", "Email Address: "),
             dateInput("dateOfAppAdd", "Date of Application: "),
-            actionButton("checkApp", "Check Application Number"),
-            verbatimTextOutput("addedAppNo"), # ( out** 3)
-            actionButton("addApp", "Submit"), actionButton("cancelApp", "Cancel"), #submit button
-            actionButton("dashFromAddAdoptApp", "Back To Dashboard") # jump to animal dash
-    ),
-    
-    # 6. tab to review pending adoption applications (owner only)
-    tabItem(tabName = "reviewAdoptApp",
-            h2("Approve/Reject Adoption Applications"),
-            tags$hr(style="border-color: black;"),
-            h4("Pending:"),
-            DT::DTOutput('currentPendingApps', width="85%"), # output current pending applications 
-            numericInput('appAdoptNoD',"Application No: ", ""), # app no to approve or reject
-            actionButton("approveApp", "Approve"), actionButton("rejectApp", "Reject"), #submit button
-            actionButton("dashFromAppReview", "Back To Dashboard") # jump to animal dash
-    ),
-    
-    # 7. tab to add a new adoption (employee only)
-    tabItem(tabName = "addAdoption",
-            h2("Add New Adoption"),
-            tags$hr(style="border-color: black;"),
-            h4("Search for Adoption Application:"),
-            textInput("alnSearch", "Search - Applicant or Co.App. Last Name: ", ""),
-            actionButton("submitLnSearch", "Submit"),
-            tags$hr(style="border-color: black;"),
-            DT::DTOutput('approvedAdoptApps', width = "85%"), # output approved adoption applications 
-            tags$hr(style="border-color: black;"),
-            tags$br(),
-            
-            # submit the adoption details:
-            h2("Submit Adoption:"),
-            numericInput("appNoForAdopt", "Enter Adoption App. No. from search: ", ""),
-            dateInput("dateOfAdoption", "Date of Adoption: "),
-            numericInput("adoptFee", "Adoption Fee: ($)", "Enter as X.XX - XXX.XX"),
-            actionButton("submitAdopt", "Submit"), actionButton("cancelAdopt", "Cancel"),
-            actionButton("dashFromAddAdoption", "Back To Dashboard") # jump to animal dash
-    ),
-    
-    #8. Reports(5): all reports are owner only
-    tabItem(tabName = "runReports",
-            actionButton("dashFromReports", "Back To Dashboard"), # jump to animal dash
-            tags$hr(style="border-color: black;"),
-            h2("1. Animal Control Report"), actionButton("runReport1", "Run: Animal Control Report"),
-            h2("Animal Control Report - 1"), actionButton("runReport1_1", "Run: Animal Control Report - Drill Down 1"),
-            h2("Animal Control Report - 2"), actionButton("runReport1_2", "Run: Animal Control Report - Drill Down 2"),
-            DT::DTOutput('report1', width = "85%"),
-            DT::DTOutput('report1_1', width = "85%"),
-            DT::DTOutput('report1_2', width = "85%"),
-            
-            tags$hr(style="border-color: black;"),
-            h2("2. Volunteer of the Month"), actionButton("runReport2", "Run: Volunteer of the Month"),
-            DT::DTOutput('report2', width = "85%"),
-            
-            tags$hr(style="border-color: black;"),
-            h2("3. Monthly Adoption Report"), actionButton("runReport3", "Run: Monthly Adoption Report"),
-            DT::DTOutput('report3', width = "85%"),
-            
-            tags$hr(style="border-color: black;"),
-            h2("4. Volunteer Profile"), 
-            textInput("vlnSearch", "Search - Volunteer Last Name: ", ""),
-            # actionButton("submitVln", "Submit"),
-            # tags$br(),
-            # h2("Volunteer search result: "),
-            # DT::DTOutput('report4search',width = "85%"),
-            actionButton("runReport4", "Run: Volunteer Profile"),
-            DT::DTOutput('report4', width = "85%"),
-            
-            tags$hr(style="border-color: black;"),
-            h2("5. Vaccine Reminder Report"), actionButton("runReport5", "Run: Vaccine Reminder Report"),
-            DT::DTOutput('report5', width = "85%")
-            
-    )
-  )))
+            actionButton("addApp", "Submit"), backButton("dashFromAddAdoptApp"),
+            h4(textOutput("addedAppNo"))),
 
-# --------------------------------------------------------------------------------------------------------------------------------------------
+    # 6. Review pending applications (owner)
+    tabItem(tabName = "reviewAdoptApp",
+            h2("Approve/Reject Adoption Applications"), tags$hr(),
+            h4("Pending:"), DTOutput("currentPendingApps"),
+            numericInput("appAdoptNoD", "Application No: ", NA, min = 1),
+            actionButton("approveApp", "Approve"), actionButton("rejectApp", "Reject"),
+            backButton("dashFromAppReview")),
+
+    # 7. Record an adoption (employees)
+    tabItem(tabName = "addAdoption",
+            h2("Add New Adoption"), h4(textOutput("adoptingAnimal")), tags$hr(),
+            h4("Search for an Approved Application:"),
+            textInput("alnSearch", "Applicant or Co-Applicant Last Name: "),
+            actionButton("submitLnSearch", "Search"),
+            DTOutput("approvedAdoptApps"), tags$hr(),
+            h2("Submit Adoption:"),
+            numericInput("appNoForAdopt", "Application No. from the search: ", NA, min = 1),
+            dateInput("dateOfAdoption", "Date of Adoption: "),
+            numericInput("adoptFee", "Adoption Fee ($): ", NA, min = 0, max = 999.99),
+            actionButton("submitAdopt", "Submit"), backButton("dashFromAddAdoption")),
+
+    # 8. Reports (owner)
+    tabItem(tabName = "runReports",
+            backButton("dashFromReports"), tags$hr(),
+            dateInput("reportMonth", "Report Month (any day in the month): ", value = lastMonth),
+            h2("1. Animal Control Report"),
+            actionButton("runReport1", "Run: Six Month Summary"),
+            actionButton("runReport1_1", "Run: Animal Control Surrenders"),
+            actionButton("runReport1_2", "Run: Adopted After 60 Days"),
+            DTOutput("report1"), DTOutput("report1_1"), DTOutput("report1_2"), tags$hr(),
+            h2("2. Volunteer of the Month"), actionButton("runReport2", "Run"),
+            DTOutput("report2"), tags$hr(),
+            h2("3. Monthly Adoption Report"), actionButton("runReport3", "Run"),
+            DTOutput("report3"), tags$hr(),
+            h2("4. Volunteer Lookup"),
+            textInput("vlnSearch", "First or Last Name: "), actionButton("runReport4", "Run"),
+            DTOutput("report4"), tags$hr(),
+            h2("5. Vaccine Reminder Report"), actionButton("runReport5", "Run"),
+            DTOutput("report5"))
+  ))
+)
+
+# ------------------------------------------------------------------------------
 # SERVER
-# --------------------------------------------------------------------------------------------------------------------------------------------
-server <- function(input, output, session){
-  
-  # default global variables are empty strs
-  empStatCode <<- ""
-  empUn <<- ""
-  petIdNum <<- 0
-  
-  # I. login to animal dash
-  observeEvent(input$enterLogin, { 
-    un = input$username
-    pw = input$password
-    
-    # a. if login button selected, get un/pw and validate by obtaining employee status (empStat) - volunteer:tff, employee:fft, owner:ftt
-    empStat = dbGetQuery(cn, paste0("SELECT (is_volunteer,is_owner,is_employee) FROM users WHERE username = ",paste0("'",un,"'")," AND password = ",paste0("'",pw,"'")))
-    
-    # if wrong combo, will return empty df
-    if(nrow(empStat) == 1){
-      empStatCode <<- empStat[1,1]
-      empUn <<- un                                                          
-      newtab = switch(input$tabs,"dashTab")
-      updateTabItems(session, "tabs", newtab)
-    } else {
-      showNotification("Error username or password not found, press cancel to refresh.", type = "warning")
-    }
-  })
-  
-  #c. if cancel button selected
-  observeEvent(input$cancelLogin, {
-    session$reload() #reset app
-  })
-  
-  #------------------------------------------------------------------------------------------------------------------------------------------------------------
-  # II.  all actions for all users
-  
-  # A. View/output dashboard
-  # show only animals that are elligible for adoption: animal is altered; animal has >=1 for all req vaccinations for its species; dates are irrelevant)
-  animalDashQuery <<- dbGetQuery(cn, paste(readLines('SQL/view_animalDash.sql'), collapse=' \n '))
-  adq_keep = animalDashQuery[,c(1:6)]
-  colnames(adq_keep) = c("ID","Name","Species","Breed","Sex","Alt.Status")
-  adq_age = data.frame(Age = paste(animalDashQuery[,7],animalDashQuery[,8], sep = '.'))
-  
-  # check adoptability status & format output table 
-  adoptStat = animalDashQuery[,10]
-  as2 = data.frame(adoptStat[1:nrow(animalDashQuery)])
-  colnames(as2)<- c("Adoptability")
-  as2$AdoptabilityStatus <- ifelse(as2$Adoptability == "(t,)", "Yes", "No")
-  adoptFinal <<- cbind(adq_keep, adq_age, Adoptability=as2$AdoptabilityStatus)
-  adtFinal = datatable(adoptFinal, selection = list(mode="single", target="row")) #formatted output table
-  output$currentDashView <- renderDT({ adtFinal })
-  
-  # calculate max capacity ------------
-  
-  maxCapT = data.frame()
-  for(i in 1:length(sl$species)){
-    sn = sl[i,1] #species name
-    sc = sl[i,2] #species cap
-    currentSpeciesNo = length(which(animalDashQuery[,3]==sn))
-    if((as.numeric(sc)-as.numeric(currentSpeciesNo)) > 0){
-      maxCap = c(sn, (sc-currentSpeciesNo))
-      maxCapT = rbind(maxCapT,maxCap)
-      currentSpaces = datatable(maxCapT, rownames = FALSE, colnames = "", options = list(dom='tip'))
-    }
+# ------------------------------------------------------------------------------
+server <- function(input, output, session) {
+
+  # Everything here belongs to one browser session
+  user <- reactiveVal(NULL)      # one-row data frame after login
+  petId <- reactiveVal(NULL)     # animal being viewed
+  changed <- reactiveVal(0)      # goes up after each change so tables reload
+
+  goTo <- function(tab) updateTabItems(session, "tabs", tab)
+  warn <- function(text) showNotification(text, type = "warning")
+  done <- function(text) {
+    changed(changed() + 1)
+    showNotification(text, type = "message")
   }
-  output$animalCap <- renderDT({ currentSpaces })
-  
-  # ---------------------------------------------------  
-  #B. if an animal is selected, go to animal detail screen and view/output animal information
+
+  isStaff <- function() !is.null(user()) && (user()$is_employee || user()$is_owner)
+  isOwner <- function() !is.null(user()) && user()$is_owner
+
+  # These stop an action quietly or with a message if the user lacks access
+  needStaff <- function() { if (!isStaff()) warn("Only employees can do that."); req(isStaff()) }
+  needOwner <- function() { if (!isOwner()) warn("Only the owner can do that."); req(isOwner()) }
+
+  # Runs a database change. Details go to the log and the user sees a short message.
+  attempt <- function(expr) {
+    tryCatch(expr, error = function(e) {
+      message("Database error: ", conditionMessage(e))
+      warn("That could not be saved. Please check the entries and try again.")
+      NULL
+    })
+  }
+
+  # ---- Login ----
+  observeEvent(input$enterLogin, {
+    found <- runQuery("SELECT username, is_volunteer, is_owner, is_employee
+                       FROM users
+                       WHERE username = $1 AND password = crypt($2, password)",
+                      trimws(input$username), input$password)
+    if (nrow(found) == 1) {
+      user(found)
+      updateTextInput(session, "password", value = "")
+      goTo("dashTab")
+    } else {
+      warn("Username or password not found.")
+    }
+  })
+  observeEvent(input$cancelLogin, session$reload())
+  observeEvent(input$logout, session$reload())
+
+  # ---- Dashboard ----
+  dash <- reactive({
+    req(user())
+    changed()
+    runFile("view_animalDash.sql")
+  })
+
+  output$currentDashView <- renderDT({
+    d <- dash()
+    data.frame(ID = d$pet_id, Name = d$animal_name, Species = d$species_name, Breed = d$breed,
+               Sex = d$sex, Altered = ifelse(d$alt_status, "Yes", "No"),
+               Age = sprintf("%dy %dm", d$age_months %/% 12L, d$age_months %% 12L),
+               Adoptable = ifelse(d$adoptable, "Yes", "No"))
+  }, rownames = FALSE, selection = "single")
+
+  # Clicking a row fills in the Pet ID box
+  observeEvent(input$currentDashView_rows_selected, {
+    updateNumericInput(session, "animalIdNo", value = dash()$pet_id[input$currentDashView_rows_selected])
+  })
+
+  spacesLeft <- function() {
+    counts <- vapply(speciesLimit$species, function(s) sum(dash()$species_name == s), integer(1))
+    setNames(pmax(speciesLimit$capacity - counts, 0L), speciesLimit$species)
+  }
+  output$animalCap <- renderTable({
+    left <- spacesLeft()
+    data.frame(Species = names(left), `Spaces Left` = unname(left), check.names = FALSE)
+  })
+
+  for (id in c("dashFromAddAnimal", "dashFromDetail", "dashFromAddAdoptApp",
+               "dashFromAppReview", "dashFromAddAdoption", "dashFromReports")) {
+    local({ button <- id; observeEvent(input[[button]], { req(user()); goTo("dashTab") }) })
+  }
+  observeEvent(input$jumpToAddAnimal, { needStaff(); goTo("addAnimal") })
+  observeEvent(input$jumpToAddApp, { needStaff(); goTo("addAdoptApp") })
+  observeEvent(input$jumpToReviewApps, { needOwner(); goTo("reviewAdoptApp") })
+  observeEvent(input$jumpToReports, { needOwner(); goTo("runReports") })
+
+  # ---- Animal detail ----
+  animal <- reactive({
+    req(user(), petId())
+    changed()
+    runQuery("SELECT pet_id, animal_name, species_name, group_concathbbreed_name AS breed,
+                     sex::TEXT AS sex, alt_status, age_months, microchip, local_control,
+                     surrender_date, surrender_reason, description, username
+              FROM animals WHERE pet_id = $1", petId())
+  })
+
+  openAnimal <- function(id) {
+    petId(as.integer(id))
+    species <- animal()$species_name
+    updateSelectizeInput(session, "breed1", choices = breedChoices[[species]], selected = character(0))
+    updateSelectInput(session, "vaccineType", choices = vaccineTypes$vaccine[vaccineTypes$species == species])
+    goTo("displayUpdateAnimal")
+  }
+
   observeEvent(input$animalIdChosen, {
-    newtab <- switch(input$tabs,"displayUpdateAnimal")
-    updateTabItems(session, "tabs", newtab)
-    petIdNum <<- input$animalIdNo
-    animalDetailQuery <<- dbGetQuery(cn, paste("SELECT * FROM animals WHERE pet_id = ",petIdNum))
-    animalVaccQuery <<- dbGetQuery(cn, paste("SELECT * FROM vaccinations WHERE pet_id = ",petIdNum))
-    output$currentAnimalDetail <- renderDT({ animalDetailQuery }, options = list(dom='tip'))
-    output$currentAnimalVacc <- renderDT({ animalVaccQuery }, options = list(dom='tip'))
-  })
-  
-  # return to dashboard from animal detail
-  observeEvent(input$dashFromAddAdopt, {
-    if(empStatCode != ""){
-      newtab <- switch(input$tabs,"dashTab")
-      updateTabItems(session, "tabs", newtab)
+    req(user())
+    id <- input$animalIdNo
+    if (!isTruthy(id) || nrow(runQuery("SELECT 1 FROM animals WHERE pet_id = $1", as.integer(id))) == 0) {
+      warn("No animal has that Pet ID.")
+    } else {
+      openAnimal(id)
     }
   })
-  
-  # ----------------------------------------------------------------------------------------------------
-  
-  #C. if animal detail edited
+
+  output$currentAnimalDetail <- renderDT(animal(), rownames = FALSE, selection = "none",
+                                         options = list(dom = "t", scrollX = TRUE))
+  output$currentAnimalVacc <- renderDT({
+    req(user(), petId())
+    changed()
+    runQuery("SELECT vaccine_name, date_adm, date_exp, vaccination_number, username
+              FROM vaccinations WHERE pet_id = $1 ORDER BY date_adm DESC", petId())
+  }, rownames = FALSE, selection = "none")
+
+  # The WHERE clause stops known details from being overwritten
+  editAnimal <- function(sql, ...) {
+    req(user(), petId())
+    rows <- attempt(runChange(sql, ..., petId()))
+    if (is.null(rows)) return()
+    if (rows == 1) done("Animal updated.") else warn("That detail is already recorded and can't be changed.")
+  }
+
   observeEvent(input$addSex1, {
-    if(empStatCode != ""){
-      sex1 = input$sex1 # sex: only if unknown
-      if(animalDetailQuery[,3]=='unknown'){
-        tryCatch({
-          dbSendQuery(cn, paste0("UPDATE animals (sex) VALUES (","'",sex1,"') WHERE (pet_id) = ",petIdNum,";"))
-        }, error = function(e){
-          showNotification("Error: please check 'sex' entry and try again", type = "warning")
-        })
-      } else {
-        showNotification("Error: please check 'sex' entry and try again", type = "warning")
-      }
-    }
+    editAnimal("UPDATE animals SET sex = $1::e_sex WHERE pet_id = $2 AND sex = 'Unknown'", input$sex1)
   })
-  
   observeEvent(input$addAltStatus1, {
-    if(empStatCode != ""){
-      alt1 = input$altStatus1 # alt status: if unalt
-      if(animalDetailQuery[,4]==0){
-        if(alt1=="neutered"){
-          statVal = "True"
-        } else if(alt1 =='spayed'){
-          statVal = "True"
-        } else {
-          statVal = "False"
-        }
-        tryCatch({
-          dbExecute(cn, paste0("UPDATE animals (alt_status) VALUES ('",statVal,"') WHERE (pet_id) = '",petIdNum,"';"))
-        }, error = function(e){
-          showNotification("Error: please check 'alt_status' entry and try again", type = "warning")
-        })
-      }
-    }
+    editAnimal("UPDATE animals SET alt_status = TRUE WHERE pet_id = $1 AND NOT alt_status")
   })
-  
   observeEvent(input$addBreed1, {
-    if(empStatCode != ""){
-      breed1 = input$breed1
-      
-      # breed: if unknown/mixed
-      if(length(breed1)>1){
-        breedList = paste(breed1, sep=",")
-      } else {
-        breedList = aBreed
-      }
-      
-      tryCatch({
-        dbExecute(cn, paste0("UPDATE animals (group_concat(hb.breed_name)) VALUES (","'",breedList,"') WHERE (pet_id) = ",petIdNum,";"))
-      }, error = function(e){
-        showNotification("Error: please check 'breed' entry and try again", type = "warning")
-      })
-    }
+    if (!length(input$breed1)) { warn("Choose at least one breed."); req(FALSE) }
+    editAnimal("UPDATE animals SET group_concathbbreed_name = $1
+                WHERE pet_id = $2
+                  AND LOWER(COALESCE(group_concathbbreed_name, 'unknown')) IN ('unknown', 'mixed')",
+               paste(sort(input$breed1), collapse = ","))
   })
-  
   observeEvent(input$addMicrochipId1, {
-    if(empStatCode != ""){
-      microchipId1 = input$microchipId  # microchip
-      if(length(microchipId1)>1){
-        tryCatch({
-          dbExecute(cn, paste0("INSERT INTO animals (microchip) VALUES (","'",microchipId1,"') WHERE (pet_id) = ",petIdNum,";"))
-        }, error = function(e){
-          showNotification("Error: please check 'microchip' entry and try again", type = "warning")
-        })
-      } else {
-        showNotification("Error: please check 'microchip' entry and try again", type = "warning")
-      }
-    }
+    if (is.na(clean(input$microchipId1))) { warn("Enter a microchip ID."); req(FALSE) }
+    editAnimal("UPDATE animals SET microchip = $1
+                WHERE pet_id = $2 AND COALESCE(microchip, '') = ''", clean(input$microchipId1))
   })
-  
-  # if cancel edit animal detail
-  observeEvent(input$cancelDetail, {
-    if(empStatCode != ""){
-      newtab <- switch(input$tabs,"dashTab")
-      updateTabItems(session, "tabs", newtab)
-    }
-  })
-  
-  # ----------------------------------------------------------------------------------------------------
-  
-  #D. if animal vaccine added
+
+  # ---- Vaccines ----
   observeEvent(input$addVacc, {
-    if(empStatCode != ""){
-      vaccNew = input$vaccType
-      vaccDate = input$dateAdmin
-      vaccExp = input$dateExp
-      vaccNum = input$vaccineNum
-      # vaccName = str_split(vaccNew, '-')[[1]][2]
-      
-      tryCatch({
-        dbExecute(cn, paste0("INSERT INTO vaccinations (pet_id, vaccine_name, date_adm, date_exp, vaccination_number, username) VALUES (",
-                             petIdNum,",'",vaccName,"',",vaccDate,",",vaccExp,",'",vaccNum,"','",empUn,"');"))
-      }, error = function(e){ 
-        showNotification("Error: please check entries and try again", type = "warning")
-      })
+    req(user(), petId())
+    if (!isTruthy(input$vaccineType) || !isTruthy(input$dateAdmin) || !isTruthy(input$dateExp) ||
+        input$dateExp <= input$dateAdmin) {
+      warn("Choose a vaccine, and an expiration date after the date it was given.")
+      req(FALSE)
     }
+    rows <- attempt(runChange(
+      "INSERT INTO vaccinations (pet_id, vaccine_name, date_adm, date_exp, vaccination_number, username)
+       VALUES ($1, $2, $3, $4, $5, $6)",
+      petId(), input$vaccineType, input$dateAdmin, input$dateExp, clean(input$vaccineNum), user()$username))
+    if (!is.null(rows)) done("Vaccine added.")
   })
-  
-  # if cancel add vaccine
-  observeEvent(input$cancelVacc, {
-    if(empStatCode != ""){
-      newtab <- switch(input$tabs,"dashTab")
-      updateTabItems(session, "tabs", newtab)
-    }
+
+  # ---- Add animal (employees) ----
+  observeEvent(input$species, {
+    updateSelectizeInput(session, "breed", choices = breedChoices[[input$species]], selected = "Unknown")
   })
-  
-  # ----------------------------------------------------------------------------------------------------
-  
-  #E. if adoption application added
-  observeEvent(input$addApp, {
-    if(empStatCode != ""){
-      appFn = input$fName
-      appLn = input$lName
-      appCfn = input$cfName
-      appFln = input$clName
-      appA1 = input$add1
-      appA2 = input$add2
-      appA3 = input$add3
-      appA4 = input$add4
-      appPhone = input$phone
-      appEmail = input$email
-      appDate = input$dateOfAppAdd
-      
-      #insert to two tables
-      tryCatch({
-        dbExecute(cn, paste0("INSERT INTO applications(app_date, coapp_f_name, coapp_l_name, a_email, is_approved, is_rejected) VALUES (",
-                             appDate,",'",appCfn,"','",appFln,"','",appEmail,"',",0,",",0,");"))
-      }, error = function(e){ 
-        showNotification("Error: please check application entries and try again", type = "warning")
-      })
-      
-      #second insert
-      tryCatch({
-        dbExecute(cn, paste0("INSERT INTO adopter(a_email,a_f_name,a_l_name, a_street_addr, a_city,	a_state, a_postal_code, a_phone) VALUES ('",
-                             appEmail,"','",appFn,"','",appLn,"','",appA1,"','",appA2,"','",appA3,"','",appA4,"',",appPhone,");"))
-      }, error = function(e){ 
-        showNotification("Error: please check application entries and try again", type = "warning")
-      })
-    }
-  })
-  
-  observeEvent(input$checkApp, {
-    req(input$email)
-    # get app number if successfully added 
-    appNum = dbGetQuery(cn, paste0("SELECT app_num FROM applications WHERE a_email = ",input$email,";"))
-    if(appNum > 0){
-      outNum = appNum
-      output$acceptedNum = renderPrint({paste0("New application added: ,",appNum)})
-    } else{
-      showNotification("Error: please check application entries and try again", type = "warning")
-    }
-  })
-  
-  # if add adoption app canceled 
-  observeEvent(input$cancelApp, {
-    if(empStatCode != ""){
-      newtab <- switch(input$tabs,"dashTab")
-      updateTabItems(session, "tabs", newtab)
-    }
-  })
-  
-  # if back to dash from add adoption app
-  observeEvent(input$dashFromAddAdoptApp, {
-    if(empStatCode != ""){
-      newtab <- switch(input$tabs,"dashTab")
-      updateTabItems(session, "tabs", newtab)
-    }
-  })
-  
-  # ------------------------------------------------------------------------------------------------------------------------------------
-  # II. actions for employees only
-  # from B- animal dash, if employee, can use add animal button from animal dashboard
-  observeEvent(input$jumpToAddAnimal,{
-    if(empStatCode %in% c("(f,f,t)","(f,t,t)")){
-      newtab = switch(input$tabs,"addAnimal")
-      updateTabItems(session, "tabs", newtab)
-    }  
-  })
-  
-  # from B- animal dash, if employee, can use add adoption app button from animal dashboard
-  observeEvent(input$jumpToAddApp,{
-    if(empStatCode %in% c("(f,f,t)","(f,t,t)")){
-      newtab = switch(input$tabs,"addAdoptApp")
-      updateTabItems(session, "tabs", newtab)
-    }
-  })
-  
-  # from C- animal detail screen, if employee, can use add adoption from this animal detail screen
-  observeEvent(input$jumpToAddAdopt,{
-    if(empStatCode %in% c("(f,f,t)","(f,t,t)")){
-      rowNum = which(adoptFinal[,1]==petIdNum)
-      if(rowNum != 0){
-        if(adoptFinal[rowNum,8] == "Yes"){ 
-          newtab = switch(input$tabs,"addAdoption")
-          updateTabItems(session, "tabs", newtab)
-        } else {
-          showNotification("Error: please check pet_id selected and try again", type = "warning")
-        }
-      } else {
-        showNotification("Error: please check pet_id selected and try again", type = "warning")
-      }
-    }
-  })
-  
-  # #F. if add animal button selected
+
   observeEvent(input$submitAddAnimal, {
-    if(empStatCode %in% c("(f,f,t)","(f,t,t)")){
-      aName = 'matt'
-      aAge = 11
-      aSex = 'Male'
-      addAlt = 'false'
-      aBreed = 'Abyssinian'
-      aSpecies = 'cat'
-      aDesc = 'mean'
-      aSurrD = "'2018-07-02'"
-      addSurrC = 'false'
-      aSurrR = 'money'
-      aMicro = 123 
-      empun = 'inge'
-      
-      # convert to 0 vs 1  for data entry in sql insert --> altStatus & surrControl
-     if(addAlt %in% c("neutered","spayed")){ addAlt = 'True' } else { addAlt = 'False' }
-     if(aSurrC == "Yes"){ addSurrC = 'True' } else { addSurC = 'False' }
-     if(length(aBreed)>1){
-       addBreed = paste(aBreed, sep=",")
-     } else {
-       addBreed = aBreed
-     }
-      
-      # send query 
-      tryCatch({
-        dbSendStatement(cn, paste0("INSERT INTO animals (pet_id, animal_name, sex, alt_status, local_control, surrender_date, surrender_reason, description, age_months, microchip, username, ",
-                             "species_name, group_concathbbreed_name) VALUES ('",aName,"','",aSex,"',",addAlt,",",addSurC,",",aSurrD,",'",aSurrR,"','",aDesc,"',",aAge,
-                             ",'",aMicro,"','",empUn,"','",aBreed,"');"))
-      }, error = function(e){ 
-        showNotification("Error: please check entries and try again", type = "warning")
-      })
+    needStaff()
+    if (is.na(clean(input$animalName)) || !isTruthy(input$animalAge) || input$animalAge < 0 ||
+        is.na(clean(input$description)) || is.na(clean(input$surrReason)) ||
+        !isTruthy(input$dateOfSurrender)) {
+      warn("Name, age, description, surrender date and surrender reason are required.")
+      req(FALSE)
+    }
+    if (spacesLeft()[[input$species]] == 0) {
+      warn("There is no space left for that species.")
+      req(FALSE)
+    }
+    breed <- if (length(input$breed)) paste(sort(input$breed), collapse = ",") else "Unknown"
+    added <- attempt(runQuery(
+      "INSERT INTO animals (animal_name, sex, alt_status, local_control, surrender_date, surrender_reason,
+                            description, age_months, microchip, username, species_name, group_concathbbreed_name)
+       VALUES ($1, $2::e_sex, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+       RETURNING pet_id",
+      clean(input$animalName), input$sex, input$altStatus == "Yes", input$surrControl == "Yes",
+      input$dateOfSurrender, clean(input$surrReason), clean(input$description),
+      as.integer(input$animalAge), clean(input$microchipId), user()$username, input$species, breed))
+    if (!is.null(added)) {
+      done(paste("Animal added with Pet ID", added$pet_id))
+      openAnimal(added$pet_id)
     }
   })
-  pet_id = 1000
-  aName = 'matt'
-  aAge = 11
-  aSex = 'Male'
-  addAlt = 'false'
-  aBreed = 'Abyssinian'
-  aSpecies = 'cat'
-  aDesc = 'mean'
-  aSurrD = "'2018-07-02'"
-  addSurrC = 'false'
-  aSurrR = 'money'
-  aMicro = 123 
-  empun = 'inge'
-  
- test <-        dbSendStatement(cn, paste0("INSERT INTO animals (pet_id, animal_name, sex, alt_status, local_control, surrender_date, surrender_reason, description, age_months, microchip, username, ",
-                                           "species_name, group_concathbbreed_name) VALUES ('",pet_id,"','",aName,"','",aSex,"',",addAlt,",",addSurrC,",",aSurrD,",'",aSurrR,"','",aDesc,"',",aAge,
-                                           ",'",aMicro,"','",empUn,"','",aSpecies,"','",aBreed,"');"))
-    
-  # if cancel add animal button selected
-  observeEvent(input$cancelAddAnimal, {
-    if(empStatCode %in% c("(f,f,t)","(f,t,t)")){
-      newtab <- switch(input$tabs,"dashTab")
-      updateTabItems(session, "tabs", newtab)
+
+  # ---- Adoption applications (employees) ----
+  newAppNo <- reactiveVal(NULL)
+  output$addedAppNo <- renderText({ req(newAppNo()); paste("Application number:", newAppNo()) })
+
+  observeEvent(input$addApp, {
+    needStaff()
+    required <- c(input$fName, input$lName, input$add1, input$add2, input$add3, input$add4,
+                  input$phone, input$email)
+    if (any(trimws(required) == "") || !isTruthy(input$dateOfAppAdd)) {
+      warn("Only the co-applicant fields can be left blank.")
+      req(FALSE)
+    }
+    # Both inserts succeed together or not at all
+    added <- attempt(dbWithTransaction(cn, {
+      runChange("INSERT INTO adopter (a_email, a_f_name, a_l_name, a_street_addr, a_city, a_state,
+                                      a_postal_code, a_phone)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                 ON CONFLICT (a_email) DO UPDATE SET
+                   a_f_name = EXCLUDED.a_f_name, a_l_name = EXCLUDED.a_l_name,
+                   a_street_addr = EXCLUDED.a_street_addr, a_city = EXCLUDED.a_city,
+                   a_state = EXCLUDED.a_state, a_postal_code = EXCLUDED.a_postal_code,
+                   a_phone = EXCLUDED.a_phone",
+                clean(input$email), clean(input$fName), clean(input$lName), clean(input$add1),
+                clean(input$add2), clean(input$add3), clean(input$add4), clean(input$phone))
+      runQuery("INSERT INTO applications (app_date, coapp_f_name, coapp_l_name, a_email, is_approved, is_rejected)
+                VALUES ($1, $2, $3, $4, FALSE, FALSE) RETURNING app_num",
+               input$dateOfAppAdd, clean(input$cfName), clean(input$clName), clean(input$email))
+    }))
+    if (!is.null(added)) {
+      newAppNo(added$app_num)
+      done("Application added.")
     }
   })
-  
-  # if return from add animal to dash
-  observeEvent(input$dashFromAddAnimal, {
-    if(empStatCode %in% c("(f,f,t)","(f,t,t)")){
-      newtab <- switch(input$tabs,"dashTab")
-      updateTabItems(session, "tabs", newtab)
-    }
+
+  # ---- Review applications (owner) ----
+  output$currentPendingApps <- renderDT({
+    req(isOwner())
+    changed()
+    runQuery("SELECT ap.app_num, ap.app_date, ad.a_f_name, ad.a_l_name, ap.a_email,
+                     ap.coapp_f_name, ap.coapp_l_name
+              FROM applications AS ap
+              INNER JOIN adopter AS ad ON ad.a_email = ap.a_email
+              WHERE NOT ap.is_approved AND NOT ap.is_rejected
+              ORDER BY ap.app_num")
+  }, rownames = FALSE, selection = "none")
+
+  decide <- function(column) {
+    needOwner()
+    req(input$appAdoptNoD)
+    rows <- attempt(runChange(paste("UPDATE applications SET", column, "= TRUE
+                                     WHERE app_num = $1 AND NOT is_approved AND NOT is_rejected"),
+                              as.integer(input$appAdoptNoD)))
+    if (is.null(rows)) return()
+    if (rows == 1) done("Decision saved.") else warn("That is not a pending application.")
+  }
+  observeEvent(input$approveApp, decide("is_approved"))
+  observeEvent(input$rejectApp, decide("is_rejected"))
+
+  # ---- Record an adoption (employees) ----
+  isAdoptable <- function(id) isTRUE(dash()$adoptable[match(id, dash()$pet_id)])
+
+  observeEvent(input$jumpToAddAdopt, {
+    needStaff()
+    req(petId())
+    if (isAdoptable(petId())) goTo("addAdoption")
+    else warn("This animal is already adopted, or still needs to be altered or vaccinated.")
   })
-  
-  # ----------------------------------------------------------------------------------------------------
-  # G. If add adoption selected
-  
-  # allow last name or co last name of application to be search, identifies app# (global var)
-  observeEvent(input$submitLnSearch, {
-    req(length(input$alnSearch)>0)
-    if(empStatCode %in% c("(f,f,t)","(f,t,t)")){
-      appSearchLn <<- dbGetQuery(cn, paste0("SELECT Ap.app_num, Ap.app_date, Ad.a_email, Ad.a_f_name, Ad.a_l_name, Ap.coapp_f_name, Ap.coapp_l_name, Ad.a_street_addr,",
-                                            "Ad.a_city, Ad.a_state, Ad.a_postal_code, Ad.a_phone FROM adopter AS Ad INNER JOIN applications AS Ap ON Ad.a_email = Ap.a_email",
-                                            " WHERE (Ap.is_approved) = True AND (Ad.a_l_name LIKE '%",input$alnSearch,"%' OR Ap.coapp_l_name LIKE '%",input$alnSearch,"%');"))
-    }
-    output$approvedAdoptApps <- renderDT({ appSearchLn }, options = list(dom='tip'))
+  output$adoptingAnimal <- renderText(paste0("Animal: ", animal()$animal_name, " (Pet ID ", petId(), ")"))
+
+  appSearch <- eventReactive(input$submitLnSearch, {
+    needStaff()
+    req(input$alnSearch)
+    runQuery("SELECT ap.app_num, ap.app_date, ad.a_f_name, ad.a_l_name, ap.coapp_f_name, ap.coapp_l_name,
+                     ad.a_email, ad.a_phone, ad.a_street_addr, ad.a_city, ad.a_state, ad.a_postal_code
+              FROM applications AS ap
+              INNER JOIN adopter AS ad ON ad.a_email = ap.a_email
+              WHERE ap.is_approved
+                AND NOT EXISTS (SELECT 1 FROM adoption AS x WHERE x.app_num = ap.app_num)
+                AND (STRPOS(LOWER(ad.a_l_name), LOWER($1)) > 0
+                     OR STRPOS(LOWER(ap.coapp_l_name), LOWER($1)) > 0)
+              ORDER BY ap.app_num", trimws(input$alnSearch))
   })
-  
-  # add this above: appNoForAdopt to get the appNum from the above search, output a table there since there can be multiple 
+  output$approvedAdoptApps <- renderDT(appSearch(), rownames = FALSE, selection = "none",
+                                       options = list(scrollX = TRUE))
+
   observeEvent(input$submitAdopt, {
-    if(empStatCode %in% c("(f,f,t)","(f,t,t)")){
-      req(input$appNoForAdopt)
-      adoptDate = input$dateOfAdoption
-      adoptCost = input$adoptFee
-      # petIdNum is global from navigation to this page from animal detail screen
-      
-      # INSERT statement to Adoptions for the given app number and petId
-      tryCatch({
-        dbExecute(cn, paste0("INSERT INTO adoption (pet_id, app_num, adoption_date, fee) VALUES (",petIdNum,",",input$appNoForAdopt,",",adoptDate,",",adoptCost,");"))
-      }, error = function(e){ 
-        showNotification("Error: please check entries and try again", type = "warning")
-      })
+    needStaff()
+    req(petId())
+    if (!isAdoptable(petId())) { warn("This animal can't be adopted."); req(FALSE) }
+    if (!isTruthy(input$appNoForAdopt) || !isTruthy(input$dateOfAdoption) ||
+        !isTruthy(input$adoptFee) || input$adoptFee < 0) {
+      warn("Enter an application number, date and fee.")
+      req(FALSE)
+    }
+    rows <- attempt(runChange(
+      "INSERT INTO adoption (pet_id, app_num, adoption_date, fee)
+       SELECT an.pet_id, ap.app_num, $3::DATE, $4::NUMERIC
+       FROM animals AS an, applications AS ap
+       WHERE an.pet_id = $1 AND ap.app_num = $2 AND ap.is_approved
+         AND $3::DATE >= an.surrender_date
+         AND NOT EXISTS (SELECT 1 FROM adoption AS x WHERE x.pet_id = an.pet_id OR x.app_num = ap.app_num)",
+      petId(), as.integer(input$appNoForAdopt), input$dateOfAdoption, as.numeric(input$adoptFee)))
+    if (is.null(rows)) return()
+    if (rows == 1) {
+      done("Adoption recorded.")
+      goTo("dashTab")
+    } else {
+      warn("Use an approved application that has no adoption yet, and a date after the surrender.")
     }
   })
-  
-  # if add adoption cancelled
-  observeEvent(input$cancelAdopt, {
-    if(empStatCode %in% c("(f,f,t)","(f,t,t)")){
-      newtab <- switch(input$tabs,"dashTab")
-      updateTabItems(session, "tabs", newtab)
-    }
-  })
-  
-  # if back to dash from add adoption
-  observeEvent(input$dashFromAddAdoption, {
-    if(empStatCode %in% c("(f,f,t)","(f,t,t)")){
-      newtab <- switch(input$tabs,"dashTab")
-      updateTabItems(session, "tabs", newtab)
-    }
-  })
-  
-  # ------------------------------------------------------------------------------------------------------------------------------------
-  # III. actions for owners only
-  
-  observeEvent(input$jumpToReviewApps, {
-    if(empStatCode == "(f,t,t)"){
-      newtab <- switch(input$tabs,"reviewAdoptApp")
-      updateTabItems(session, "tabs", newtab)
-    }
-  })
-  
-  observeEvent(input$jumpToReports, {
-    if(empStatCode == "(f,t,t)"){
-      newtab <- switch(input$tabs,"runReports")
-      updateTabItems(session, "tabs", newtab)
-    }    
-  })
-  
-  # H. If review adoption applications selected
-  pendAppQuery = dbGetQuery(cn, paste("SELECT * FROM applications WHERE is_approved = False AND is_rejected = False;"))
-  output$currentPendingApps <- renderDT({ pendAppQuery }, options = list(dom='tip'))
-  
-  observeEvent(input$approveApp, {
-    if(empStatCode == "0,1,1"){
-      req(input$appAdoptNoD)
-      tryCatch({
-        dbExecute(cn, paste0("UPDATE applications SET is_approved = True WHERE (app_num) = ",input$appAdoptNoD,";"))
-      }, error = function(e){ 
-        showNotification("Error: please check entry and try again", type = "warning")
-      })
-    }
-  })
-  
-  # if rejecting an application
-  observeEvent(input$rejectApp, {
-    if(empStatCode == "0,1,1"){
-      req(input$appAdoptNoD)
-      tryCatch({
-        dbExecute(cn, paste0("UPDATE applications SET is_rejected = True WHERE (app_num) = ",input$appAdoptNoD,";"))
-      }, error = function(e){ 
-        showNotification("Error: please check entry and try again", type = "warning")
-      })
-    }
-  })
-  
-  # if return from dash from application review
-  observeEvent(input$dashFromAppReview, {
-    if(empStatCode == "(f,t,t)"){
-      newtab <- switch(input$tabs,"dashTab")
-      updateTabItems(session, "tabs", newtab)
-    }
-  })
-  
-  # ----------------------------------------------------------------------------------------------------
-  
-  # I. If reports selected run that report, if return to dash selected then go to dashTab
-  observeEvent(input$dashFromReports, {
-    if(empStatCode == "(f,t,t)"){
-      newtab <- switch(input$tabs,"dashTab")
-      updateTabItems(session, "tabs", newtab)
-    }
-  })
-  
-  # report1 - animal control report
-  observeEvent(input$runReport1, {
-    if(empStatCode == "(f,t,t)"){
-      #run the query and output resulting table?:
-      report1 = dbGetQuery(cn, paste(readLines('SQL/report1.sql'), collapse=' \n '))
-      output$report1 <- renderDT({ report1 }, options = list(dom='tip'))
-    } else{
-      showNotification("Error: please try again", type = "warning")
-    }
-  })
-  
-  # report1 - drill down 1, animal information
-  observeEvent(input$runReport1_1, {
-    if(empStatCode == "(f,t,t)"){
-      report1_1 = dbGetQuery(cn, paste(readLines('SQL/report1_1.sql'), collapse=' \n '))
-      output$report1_1 <- renderDT({ report1_1 }, options = list(dom='tip'))
-    } else{
-      showNotification("Error: please try again", type = "warning")
-    }
-  })
-  
-  # report1 - driil down 2, animals rescued over 60 days adopted in that month
-  observeEvent(input$runReport1_2, {
-    if(empStatCode == "(f,t,t)"){
-      report1_2 = dbGetQuery(cn, paste(readLines('SQL/report1_2.sql'), collapse=' \n '))
-      output$report1_2 <- renderDT({ report1_2 }, options = list(dom='tip'))
-    } else{
-      showNotification("Error: please try again", type = "warning")
-    }
-  })
-  
-  # report2 - volunteer of the month
-  observeEvent(input$runReport2, {
-    if(empStatCode == "(f,t,t)"){
-      report2 = dbGetQuery(cn, paste(readLines('SQL/report2.sql'), collapse=' \n '))
-      output$report2 <- renderDT({ report2 }, options = list(dom='tip'))
-    } else{
-      showNotification("Error: please try again", type = "warning")
-    }
-  })
-  
-  # report3 - monthly adoption report
-  observeEvent(input$runReport3, {
-    if(empStatCode == "(f,t,t)"){
-      report3 = dbGetQuery(cn, paste(readLines('SQL/report3.sql'), collapse=' \n '))
-      output$report3 <- renderDT({ report3 }, options = list(dom='tip'))
-    }else{
-      showNotification("Error: please try again", type = "warning")
-    }
-  })
-  
-  # report4 - volunteer lookup & get last name for search
-  observeEvent(input$runReport4, {
-    req(input$vlnSearch)
-    if(empStatCode == "(f,t,t)"){
-      r4seach = dbGetQuery(cn, paste0("SELECT (u_f_name, u_l_name, email, phone) FROM users WHERE is_volunteer=True AND (u_l_name LIKE '%",input$vlnSearch,"%') ORDER BY u_l_name ASC;"))
-      output$report4 <- renderDT({ r4seach }, options = list(dom='tip'))
-    }else{
-      showNotification("Error: please try again", type = "warning")
-    }
-  })
-  
-  #report5 - vaccine reminder
-  observeEvent(input$runReport5, {
-    if(empStatCode == "(f,t,t)"){
-      report5 = dbGetQuery(cn, paste(readLines('SQL/report_5.sql'), collapse=' \n '))
-      output$report5 <- renderDT({ report5 }, options = list(dom='tip'))
-    }else{
-      showNotification("Error: please try again", type = "warning")
-    }
-  })
+
+  # ---- Reports (owner) ----
+  reportMonth <- function() {
+    req(input$reportMonth)
+    as.Date(format(input$reportMonth, "%Y-%m-01"))
+  }
+  addReport <- function(button, table, file, param = reportMonth) {
+    result <- eventReactive(input[[button]], { needOwner(); runFile(file, param()) })
+    output[[table]] <- renderDT(result(), rownames = FALSE, selection = "none",
+                                options = list(scrollX = TRUE))
+  }
+  addReport("runReport1", "report1", "report1.sql")
+  addReport("runReport1_1", "report1_1", "report1_1.sql")
+  addReport("runReport1_2", "report1_2", "report1_2.sql")
+  addReport("runReport2", "report2", "report2.sql")
+  addReport("runReport3", "report3", "report3.sql")
+  addReport("runReport4", "report4", "report4.sql", function() { req(input$vlnSearch); trimws(input$vlnSearch) })
+  addReport("runReport5", "report5", "report_5.sql")
 }
 
-
-# --------------------------------------------------------------------------------------------------------------------------------------------
-shinyApp(ui = ui, server = server) #keep here
-# --------------------------------------------------------------------------------------------------------------------------------------------
+shinyApp(ui = ui, server = server)

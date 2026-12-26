@@ -27,20 +27,44 @@ The final design has nine tables:
 | --- | --- |
 | `shiny_r.r` | The Shiny application |
 | `create_tables_final.sql` | Final tables with sample data. Start here. |
-| `report1.sql.sql` to `report3.sql.sql`, `adoption_surrender.sql` | Report queries |
-| `create_tables.sql`, `create_sample_data_tables.sql`, `create_fict_val.sql`, `insert_sample_data.sql` | Earlier drafts and sample data |
+| `SQL/` | Dashboard and report queries used by the app |
+| `create_tables.sql`, `create_sample_data_tables.sql`, `create_fict_val.sql`, `insert_sample_data.sql` | Earlier drafts, not used by the app |
 
 ## Running it
 
-1. Create a PostgreSQL database and run `create_tables_final.sql`.
-2. Point the app at your own database, set the `SHELTER_DB_PASSWORD` environment variable, and set your working directory.
-3. Put the report queries in a folder named `SQL`, using the file names the app expects.
-4. Run `shiny_r.r` in R. It installs any missing packages.
+You need R and PostgreSQL.
 
-Two queries the app reads, `view_animalDash.sql` and `report_5.sql`, are not included, so the animal dashboard and vaccine reminder report will not work without them.
+1. Create the database and load the tables and sample data. The script drops and recreates its tables each time it runs.
 
-## Limitations
+   ```bash
+   createdb ingeshelter
+   psql -d ingeshelter -f create_tables_final.sql
+   ```
 
-This is a course project and is not ready for real use. It stores passwords as plain text and builds SQL from user input, which leaves it open to SQL injection.
+2. Set the database password. The other settings are optional: `SHELTER_DB_HOST`, `SHELTER_DB_PORT`, `SHELTER_DB_USER` and `SHELTER_DB_NAME`. They default to `localhost`, `5432`, `postgres` and `ingeshelter`.
+
+   ```bash
+   export SHELTER_DB_PASSWORD="your-password"
+   ```
+
+3. Start the app from this folder. It installs any missing packages.
+
+   ```bash
+   Rscript -e 'shiny::runApp("shiny_r.r", launch.browser = TRUE)'
+   ```
+
+The sample data includes these logins:
+
+| Type | Username | Password |
+| --- | --- | --- |
+| Owner | `inge` | `inge` |
+| Employee | `user02` | `pass02` |
+| Volunteer | `user01` | `pass01` |
+
+The sample data ends in early 2020, so reports open on the latest month that has data.
+
+## Security
+
+Passwords are stored as bcrypt hashes, queries use parameters to prevent SQL injection, and the server checks the user's role before each action. This is still a course project: it has no login attempt limits or audit log, and the sample logins are public, so do not use it with real data as is.
 
 **Stack:** R, Shiny, PostgreSQL
